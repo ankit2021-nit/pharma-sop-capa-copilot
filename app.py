@@ -221,3 +221,8 @@ def home():
   </script>
 </body>
 </html>"""
+
+
+@app.get("/{full_path:path}", response_class=HTMLResponse)
+def catch_all(full_path: str):
+    return home()
