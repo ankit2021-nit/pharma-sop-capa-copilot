@@ -1,7 +1,6 @@
 import os
 import json
 import uuid
-import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, List
@@ -12,112 +11,80 @@ from pydantic import BaseModel
 
 from agent import search_sop_knowledge_base
 
-app = FastAPI(title="Pharma Shop-Floor SOP & CAPA AI Copilot")
+app = FastAPI(title="Shop-Floor SOP & Deviation Assistant")
 
-# Vercel serverless functions only allow writes to /tmp
-DATA_DIR = Path("/tmp/pharma_copilot_logs") if os.getenv("VERCEL") else Path(__file__).resolve().parent / "logs"
-AUDIT_FILE = DATA_DIR / "alcoa_audit_trail.jsonl"
-CAPA_FILE = DATA_DIR / "approved_capas.json"
-PENDING_DRAFTS: Dict[str, Dict[str, Any]] = {}
-
-
-def log_alcoa(actor_id: str, role: str, action: str, record_id: str, details: Dict[str, Any]) -> Dict[str, Any]:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    prev_hash = "GENESIS"
-    if AUDIT_FILE.exists():
-        lines = AUDIT_FILE.read_text(encoding="utf-8").strip().splitlines()
-        if lines:
-            prev_hash = hashlib.sha256(lines[-1].encode("utf-8")).hexdigest()
-
-    entry = {
-        "audit_id": f"AUD-{uuid.uuid4().hex[:8].upper()}",
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "actor_id": actor_id,
-        "role": role,
-        "action": action,
-        "record_id": record_id,
-        "details": details,
-        "prev_record_sha256": prev_hash,
-    }
-    entry["record_sha256"] = hashlib.sha256(json.dumps(entry, sort_keys=True).encode("utf-8")).hexdigest()
-    with open(AUDIT_FILE, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry) + "\n")
-    return entry
+# Vercel allows writes only in /tmp; locally it saves in ./logs
+DATA_DIR = Path("/tmp/shopfloor_logs") if os.getenv("VERCEL") else Path(__file__).resolve().parent / "logs"
+TICKETS_FILE = DATA_DIR / "approved_tickets.json"
+PENDING_TICKETS: Dict[str, Dict[str, Any]] = {}
 
 
 class AlertRequest(BaseModel):
     batch_id: str
-    scenario: str
+    issue: str
 
 
 class ApprovalRequest(BaseModel):
-    capa_id: str
+    ticket_id: str
     approved: bool
-    reviewer_id: str
-    comments: str
+    supervisor_name: str
+    notes: str
 
 
 @app.post("/api/analyze")
-def analyze_alert(req: AlertRequest):
-    sop_context = search_sop_knowledge_base.invoke({"query": req.scenario})
-    text_lower = req.scenario.lower()
+def analyze_issue(req: AlertRequest):
+    # 1. Search SOP documents for exact operating rules (RAG)
+    sop_reference = search_sop_knowledge_base.invoke({"query": req.issue})
+    text = req.issue.lower()
 
-    if "conductivity" in text_lower or "1.8" in text_lower or "rinse" in text_lower:
-        sop_ref = "SOP-MFG-042_Tablet_Press_Cleaning.md"
-        severity = "Major"
-        containment = "Halt line clearance immediately. Perform a 5-minute Purified Water flush and re-test conductivity."
-        capa_plan = "Investigate detergent dosing valve and PW loop quality; verify calibration of inline conductivity sensor."
-    elif "pressure" in text_lower or "pa" in text_lower:
-        sop_ref = "SOP-MFG-042_Tablet_Press_Cleaning.md"
-        severity = "Critical"
-        containment = "Halt Rotary Tablet Press RTP-45 immediately, quarantine open product drums, and notify HVAC Maintenance."
-        capa_plan = "Inspect HEPA differential pressure transmitter and AHU exhaust damper; perform cross-contamination swab test."
+    # 2. Match severity, immediate action, and draft deviation ticket
+    if "conductivity" in text or "rinse" in text:
+        sop_doc = "SOP-MFG-042_Tablet_Press_Cleaning.md"
+        priority = "High"
+        immediate_action = "Pause line clearance. Run a 5-minute Purified Water flush and re-check the reading."
+        preventive_plan = "Check detergent dosing valve and verify rinse water sensor calibration."
+    elif "pressure" in text or "pa" in text:
+        sop_doc = "SOP-MFG-042_Tablet_Press_Cleaning.md"
+        priority = "Critical"
+        immediate_action = "Stop the tablet press immediately, hold open drums, and call HVAC maintenance."
+        preventive_plan = "Inspect room airflow dampers and differential pressure sensor."
     else:
-        sop_ref = "SOP-QA-108_Cleanroom_Excursion.md"
-        severity = "Major"
-        containment = f"Quarantine exposed in-process Batch {req.batch_id}, pause granulation, and notify QA Lead within 15 minutes."
-        capa_plan = f"Inspect AHU chilled water valve and dehumidifier coils; run stability/moisture testing on Batch {req.batch_id}."
+        sop_doc = "SOP-QA-108_Cleanroom_Excursion.md"
+        priority = "High"
+        immediate_action = f"Hold Batch {req.batch_id}, pause granulation, and inform the Shift QA Supervisor."
+        preventive_plan = f"Inspect HVAC cooling valve/dehumidifier and check Batch {req.batch_id} quality before release."
 
-    capa_id = f"CAPA-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
-    draft = {
-        "capa_id": capa_id,
+    ticket_id = f"DEV-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
+    draft_ticket = {
+        "ticket_id": ticket_id,
         "batch_id": req.batch_id,
-        "sop_reference": sop_ref,
-        "severity": severity,
-        "deviation_summary": req.scenario,
-        "immediate_containment": containment,
-        "proposed_capa": capa_plan,
-        "status": "PENDING_QA_APPROVAL",
+        "matched_sop": sop_doc,
+        "priority": priority,
+        "issue_reported": req.issue,
+        "immediate_action": immediate_action,
+        "recommended_capa": preventive_plan,
+        "status": "WAITING_FOR_SUPERVISOR_APPROVAL",
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
-    PENDING_DRAFTS[capa_id] = draft
-    audit_entry = log_alcoa("AI_COPILOT_AGENT_V1", "Automated Assistant", "CAPA_DRAFT_CREATED", capa_id, draft)
-    return {"sop_context": sop_context, "capa_draft": draft, "audit_entry": audit_entry}
+    PENDING_TICKETS[ticket_id] = draft_ticket
+    return {"sop_clauses": sop_reference, "draft_ticket": draft_ticket}
 
 
 @app.post("/api/approve")
-def approve_capa(req: ApprovalRequest):
-    draft = PENDING_DRAFTS.get(req.capa_id, {"capa_id": req.capa_id, "batch_id": "N/A"})
-    status = "APPROVED_AND_COMMITTED" if req.approved else "REJECTED_BY_QA"
-    draft["status"] = status
-    draft["qa_reviewer_id"] = req.reviewer_id
-    draft["qa_comments"] = req.comments
-    draft["signed_off_utc"] = datetime.now(timezone.utc).isoformat()
-
-    audit_entry = log_alcoa(
-        req.reviewer_id,
-        "QA Approver (Human-in-the-Loop)",
-        status,
-        req.capa_id,
-        {"comments": req.comments},
-    )
+def approve_ticket(req: ApprovalRequest):
+    ticket = PENDING_TICKETS.get(req.ticket_id, {"ticket_id": req.ticket_id, "batch_id": "N/A"})
+    ticket["status"] = "APPROVED" if req.approved else "REJECTED"
+    ticket["approved_by"] = req.supervisor_name
+    ticket["supervisor_notes"] = req.notes
+    ticket["reviewed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     if req.approved:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        existing: List[Dict[str, Any]] = json.loads(CAPA_FILE.read_text(encoding="utf-8")) if CAPA_FILE.exists() else []
-        existing.append(draft)
-        CAPA_FILE.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        saved: List[Dict[str, Any]] = json.loads(TICKETS_FILE.read_text(encoding="utf-8")) if TICKETS_FILE.exists() else []
+        saved.append(ticket)
+        TICKETS_FILE.write_text(json.dumps(saved, indent=2), encoding="utf-8")
 
-    return {"capa_record": draft, "audit_entry": audit_entry}
+    return {"final_ticket": ticket}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -127,11 +94,11 @@ def home():
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Pharma SOP & CAPA AI Copilot</title>
+  <title>Shop-Floor SOP & Deviation Assistant</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
-    .container { max-width: 920px; margin: 0 auto; }
-    .badge { background: #1e293b; border: 1px solid #38bdf8; color: #38bdf8; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .container { max-width: 860px; margin: 0 auto; }
+    .badge { background: #1e293b; border: 1px solid #38bdf8; color: #38bdf8; padding: 4px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px; margin-top: 18px; }
     label { display: block; font-size: 13px; color: #94a3b8; margin-bottom: 6px; font-weight: 600; }
     input, select, textarea { width: 100%; box-sizing: border-box; background: #0f172a; border: 1px solid #475569; color: #f8fafc; padding: 10px; border-radius: 8px; margin-bottom: 14px; font-size: 14px; }
@@ -139,84 +106,76 @@ def home():
     button:hover { background: #1d4ed8; }
     button.approve { background: #16a34a; }
     button.reject { background: #dc2626; margin-left: 8px; }
-    pre { background: #020617; border: 1px solid #334155; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 12.5px; color: #a5f3fc; white-space: pre-wrap; }
+    pre { background: #020617; border: 1px solid #334155; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 13px; color: #a5f3fc; white-space: pre-wrap; }
     .hidden { display: none; }
   </style>
 </head>
 <body>
   <div class="container">
-    <span class="badge">21 CFR Part 11 &bull; ALCOA+ Governed &bull; LangGraph RAG + HITL</span>
-    <h1 style="margin: 10px 0 4px;">Pharma Shop-Floor SOP &amp; CAPA AI Copilot</h1>
-    <p style="color:#94a3b8; margin-top:0;">Interactive Proof-of-Concept for Manufacturing Operations &amp; Quality Assurance</p>
+    <span class="badge">AI SOP Search (RAG) &bull; Automated Ticket Drafting &bull; Human Approval</span>
+    <h1 style="margin: 10px 0 4px;">Shop-Floor SOP &amp; Deviation Assistant</h1>
+    <p style="color:#94a3b8; margin-top:0;">Instant SOP troubleshooting and deviation ticket workflow for manufacturing teams</p>
 
     <div class="card">
-      <h3>1. Shop-Floor Operator Telemetry / Deviation Alert</h3>
+      <h3>Step 1: Report Shop-Floor Issue</h3>
       <label>Batch ID</label>
       <input id="batchId" value="B-2026-089" />
-      <label>Select Preset Deviation or Enter Custom Observation</label>
-      <select id="preset" onchange="document.getElementById('scenario').value = this.value">
-        <option value="Grade C cleanroom temperature spiked to 28.4°C and 64% RH for 40 minutes during granulation.">Cleanroom Temp/RH Excursion (28.4°C, 64% RH, 40 mins)</option>
-        <option value="Rotary Tablet Press RTP-45 final rinse conductivity measured 1.85 µS/cm after two Purified Water flushes.">Tablet Press Line Clearance Conductivity Breach (1.85 µS/cm)</option>
-        <option value="Compression suite differential pressure dropped to +6 Pa relative to corridor during batch run.">Compression Suite Differential Pressure Drop (+6 Pa)</option>
+      <label>Choose Sample Issue or Type Your Own</label>
+      <select id="preset" onchange="document.getElementById('issue').value = this.value">
+        <option value="Cleanroom temperature reached 28.4°C and 64% RH for 40 minutes during granulation.">Cleanroom Temp &amp; Humidity Spike (28.4°C, 64% RH)</option>
+        <option value="Tablet press final rinse water conductivity measured 1.85 µS/cm after cleaning.">Tablet Press Rinse Conductivity High (1.85 µS/cm)</option>
+        <option value="Compression room differential pressure dropped to +6 Pa during batch run.">Compression Room Pressure Drop (+6 Pa)</option>
       </select>
-      <textarea id="scenario" rows="3">Grade C cleanroom temperature spiked to 28.4°C and 64% RH for 40 minutes during granulation.</textarea>
-      <button onclick="runCopilot()">Run SOP Retrieval &amp; Draft CAPA</button>
+      <textarea id="issue" rows="3">Cleanroom temperature reached 28.4°C and 64% RH for 40 minutes during granulation.</textarea>
+      <button onclick="checkSop()">Find SOP &amp; Draft Ticket</button>
     </div>
 
-    <div id="hitlCard" class="card hidden">
-      <h3>2. Retrieved SOP Clauses &amp; Human-in-the-Loop (HITL) QA Gate</h3>
-      <label>Grounded SOP Citations</label>
-      <pre id="sopOutput"></pre>
-      <label>AI-Drafted CAPA Record (Paused Pending QA Sign-Off per SOP-QC-019)</label>
-      <pre id="capaOutput"></pre>
-      <label>QA Reviewer ID</label>
-      <input id="reviewerId" value="QA_LEAD_ANKIT_01" />
-      <label>QA Review Rationale</label>
-      <input id="comments" value="Verified BMS/SCADA trend log and batch quarantine. Approved for QMS commitment." />
-      <button class="approve" onclick="submitApproval(true)">Approve &amp; Sign Off (ALCOA+)</button>
-      <button class="reject" onclick="submitApproval(false)">Reject Draft</button>
-    </div>
-
-    <div id="auditCard" class="card hidden">
-      <h3>3. Tamper-Evident ALCOA+ Audit Trail (SHA-256 Hash-Chained)</h3>
-      <pre id="auditOutput"></pre>
+    <div id="reviewCard" class="card hidden">
+      <h3>Step 2: Matched SOP Rule &amp; Supervisor Approval</h3>
+      <label>Relevant SOP Section Found</label>
+      <pre id="sopBox"></pre>
+      <label>Draft Deviation / CAPA Ticket (Requires Human Sign-Off)</label>
+      <pre id="ticketBox"></pre>
+      <label>Supervisor Name / ID</label>
+      <input id="supervisorName" value="Ankit Prasad (Shift QA)" />
+      <label>Approval Note</label>
+      <input id="notes" value="Verified machine logs and batch hold. Approved." />
+      <button class="approve" onclick="reviewTicket(true)">Approve Ticket</button>
+      <button class="reject" onclick="reviewTicket(false)">Reject Ticket</button>
     </div>
   </div>
 
   <script>
-    let currentCapaId = null;
-    async function runCopilot() {
+    let currentTicketId = null;
+    async function checkSop() {
       const res = await fetch('/api/analyze', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           batch_id: document.getElementById('batchId').value,
-          scenario: document.getElementById('scenario').value
+          issue: document.getElementById('issue').value
         })
       });
       const data = await res.json();
-      currentCapaId = data.capa_draft.capa_id;
-      document.getElementById('sopOutput').textContent = data.sop_context;
-      document.getElementById('capaOutput').textContent = JSON.stringify(data.capa_draft, null, 2);
-      document.getElementById('auditOutput').textContent = JSON.stringify(data.audit_entry, null, 2);
-      document.getElementById('hitlCard').classList.remove('hidden');
-      document.getElementById('auditCard').classList.remove('hidden');
+      currentTicketId = data.draft_ticket.ticket_id;
+      document.getElementById('sopBox').textContent = data.sop_clauses;
+      document.getElementById('ticketBox').textContent = JSON.stringify(data.draft_ticket, null, 2);
+      document.getElementById('reviewCard').classList.remove('hidden');
     }
 
-    async function submitApproval(approved) {
+    async function reviewTicket(approved) {
       const res = await fetch('/api/approve', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
-          capa_id: currentCapaId,
+          ticket_id: currentTicketId,
           approved: approved,
-          reviewer_id: document.getElementById('reviewerId').value,
-          comments: document.getElementById('comments').value
+          supervisor_name: document.getElementById('supervisorName').value,
+          notes: document.getElementById('notes').value
         })
       });
       const data = await res.json();
-      document.getElementById('capaOutput').textContent = JSON.stringify(data.capa_record, null, 2);
-      document.getElementById('auditOutput').textContent = JSON.stringify(data.audit_entry, null, 2);
+      document.getElementById('ticketBox').textContent = JSON.stringify(data.final_ticket, null, 2);
     }
   </script>
 </body>
