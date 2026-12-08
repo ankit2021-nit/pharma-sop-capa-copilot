@@ -1,0 +1,15 @@
+[
+  {
+    "capa_id": "CAPA-20261208-DEMO",
+    "batch_id": "B-2026-089",
+    "sop_reference": "SOP-QA-108_Cleanroom_Excursion.md",
+    "severity": "Major",
+    "deviation_summary": "Grade C cleanroom temperature reached 28.4\u00b0C (>27.0\u00b0C limit) and 64% RH (>60% limit) for 40 minutes during granulation.",
+    "immediate_containment": "Quarantine exposed in-process Batch B-2026-089, pause granulation immediately, and notify QA Lead within 15 minutes.",
+    "proposed_capa": "Inspect AHU chilled water valve and dehumidifier coils; perform stability/moisture impact testing on Batch B-2026-089 prior to release.",
+    "status": "APPROVED_AND_COMMITTED",
+    "qa_reviewer_id": "QA_LEAD_ANKIT_01",
+    "qa_comments": "Verified BMS trend log. Containment confirmed; approved CAPA initiation.",
+    "signed_off_utc": "2026-12-08T13:06:47.183190+00:00"
+  }
+]
